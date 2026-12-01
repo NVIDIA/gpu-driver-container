@@ -87,16 +87,29 @@ _resolve_rhel_version() {
 # Resolve the kernel version to the form major.minor.patch-revision.
 _resolve_kernel_version() {
     echo "Resolving Linux kernel version..."
+    local page_size_suffix=""
+    if [[ "${KERNEL_VERSION}" == *+64k ]]; then
+        page_size_suffix="+64k"
+    fi
+    local package_version="${KERNEL_VERSION%+64k}"
     local version=$(yum -q list available --showduplicates kernel-headers |
-      awk -v arch=$(uname -m) 'NR>1 {print $2"."arch}' | tac | grep -E -m1 "^${KERNEL_VERSION/latest/.*}")
+      awk -v arch="$(uname -m)" 'NR>1 {print $2"."arch}' | tac | grep -E -m1 "^${package_version/latest/.*}")
 
     if [ -z "${version}" ]; then
         echo "Could not resolve Linux kernel version" >&2
         return 1
     fi
-    KERNEL_VERSION="${version}"
+    KERNEL_VERSION="${version}${page_size_suffix}"
     echo "Proceeding with Linux kernel version ${KERNEL_VERSION}"
     return 0
+}
+
+_kernel_package_prefix() {
+    if [[ "${KERNEL_VERSION}" == *+64k ]]; then
+        echo "kernel-64k"
+    else
+        echo "kernel"
+    fi
 }
 
 _set_daemons_status() {
@@ -148,11 +161,11 @@ _install_prerequisites() (
     fi
 
     echo "Installing Linux kernel headers..."
-    dnf -q -y --releasever=${DNF_RELEASEVER} install kernel-headers-${KERNEL_VERSION} kernel-devel-${KERNEL_VERSION} > /dev/null
+    dnf -q -y --releasever="${DNF_RELEASEVER}" install "kernel-headers-${KERNEL_VERSION%+64k}" "$(_kernel_package_prefix)-devel-${KERNEL_VERSION%+64k}" > /dev/null
     ln -s /usr/src/kernels/${KERNEL_VERSION} /lib/modules/${KERNEL_VERSION}/build
 
     echo "Installing Linux kernel module files..."
-    dnf -q -y --releasever=${DNF_RELEASEVER} install kernel-${KERNEL_VERSION} > /dev/null
+    dnf -q -y --releasever="${DNF_RELEASEVER}" install "$(_kernel_package_prefix)-${KERNEL_VERSION%+64k}" > /dev/null
 
     # Prevent depmod from giving a WARNING about missing files
     touch /lib/modules/${KERNEL_VERSION}/modules.order
@@ -198,7 +211,7 @@ _install_prerequisites() (
 _remove_prerequisites() {
     true
     if [ "${PACKAGE_TAG:-}" != "builtin" ]; then
-        dnf -q -y remove kernel-headers-${KERNEL_VERSION} kernel-devel-${KERNEL_VERSION} > /dev/null
+        dnf -q -y remove "kernel-headers-${KERNEL_VERSION%+64k}" "$(_kernel_package_prefix)-devel-${KERNEL_VERSION%+64k}" > /dev/null
         # TODO remove module files not matching an existing driver package.
     fi
 }
