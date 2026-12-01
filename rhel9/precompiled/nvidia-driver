@@ -272,7 +272,7 @@ _load_driver() {
         _copy_vgpu_licensing_config
         _start_nvidia_gridd
 
-        _start_vgpu_license_watcher
+        _start_vgpu_licensing_watcher
 
         # Start virtual topology daemon
         _start_vgpu_topology_daemon
@@ -417,16 +417,16 @@ _unmount_rootfs() {
 VGPU_LICENSING_CONFIG_DIR="/drivers/licensing-config"
 VGPU_LICENSING_LEGACY_GRIDD_CONF="/drivers/gridd.conf"
 VGPU_LICENSING_LEGACY_TOKEN_DIR="/drivers/ClientConfigToken"
-VGPU_LICENSING_TOKEN_NAME="client_configuration_token.tok"
+VGPU_LICENSING_TOKEN_FILE_NAME="client_configuration_token.tok"
 # Kept inside the container: /run/nvidia is a host path and the backup holds the NLS token.
 VGPU_LICENSING_BACKUP_DIR="/tmp/vgpu-licensing-backup"
 VGPU_GRIDD_CONF="/etc/nvidia/gridd.conf"
 VGPU_GRIDD_TOKEN_DIR="/etc/nvidia/ClientConfigToken"
 VGPU_GRIDD_PID_FILE="/var/run/nvidia-gridd/nvidia-gridd.pid"
-VGPU_LICENSE_WATCHER_PID=""
+VGPU_LICENSING_WATCHER_PID=""
 VGPU_LICENSING_APPLIED_DIGEST=""
 
-_vgpu_licensing_gridd_conf_source() {
+_vgpu_licensing_gridd_conf_path() {
     if [ -f "${VGPU_LICENSING_CONFIG_DIR}/gridd.conf" ]; then
         echo "${VGPU_LICENSING_CONFIG_DIR}/gridd.conf"
     else
@@ -437,10 +437,10 @@ _vgpu_licensing_gridd_conf_source() {
 # Hashes content because kubelet swaps a projected volume by relinking '..data',
 # which makes mtimes unreliable. Hashing also keeps the token out of xtrace output.
 _vgpu_licensing_digest() {
-    local source_files=("$(_vgpu_licensing_gridd_conf_source)")
+    local source_files=("$(_vgpu_licensing_gridd_conf_path)")
     if [ "${VGPU_LICENSE_SERVER_TYPE:-}" = "NLS" ]; then
-        if [ -f "${VGPU_LICENSING_CONFIG_DIR}/${VGPU_LICENSING_TOKEN_NAME}" ]; then
-            source_files+=("${VGPU_LICENSING_CONFIG_DIR}/${VGPU_LICENSING_TOKEN_NAME}")
+        if [ -f "${VGPU_LICENSING_CONFIG_DIR}/${VGPU_LICENSING_TOKEN_FILE_NAME}" ]; then
+            source_files+=("${VGPU_LICENSING_CONFIG_DIR}/${VGPU_LICENSING_TOKEN_FILE_NAME}")
         else
             source_files+=("${VGPU_LICENSING_LEGACY_TOKEN_DIR}"/*)
         fi
@@ -455,12 +455,12 @@ _copy_vgpu_licensing_config() {
     digest="$(_vgpu_licensing_digest)"
 
     echo "Copying gridd.conf..."
-    cp "$(_vgpu_licensing_gridd_conf_source)" "${VGPU_GRIDD_CONF}" || return 1
+    cp "$(_vgpu_licensing_gridd_conf_path)" "${VGPU_GRIDD_CONF}" || return 1
     if [ "${VGPU_LICENSE_SERVER_TYPE:-}" = "NLS" ]; then
         echo "Copying ClientConfigToken..."
         mkdir -p "${VGPU_GRIDD_TOKEN_DIR}" || return 1
-        if [ -f "${VGPU_LICENSING_CONFIG_DIR}/${VGPU_LICENSING_TOKEN_NAME}" ]; then
-            cp "${VGPU_LICENSING_CONFIG_DIR}/${VGPU_LICENSING_TOKEN_NAME}" "${VGPU_GRIDD_TOKEN_DIR}/" || return 1
+        if [ -f "${VGPU_LICENSING_CONFIG_DIR}/${VGPU_LICENSING_TOKEN_FILE_NAME}" ]; then
+            cp "${VGPU_LICENSING_CONFIG_DIR}/${VGPU_LICENSING_TOKEN_FILE_NAME}" "${VGPU_GRIDD_TOKEN_DIR}/" || return 1
         else
             cp "${VGPU_LICENSING_LEGACY_TOKEN_DIR}"/* "${VGPU_GRIDD_TOKEN_DIR}/" || return 1
         fi
@@ -472,16 +472,23 @@ _copy_vgpu_licensing_config() {
 _backup_vgpu_licensing_config() {
     rm -rf "${VGPU_LICENSING_BACKUP_DIR}" || return 1
     mkdir -m 700 "${VGPU_LICENSING_BACKUP_DIR}" || return 1
-    cp -a "${VGPU_GRIDD_CONF}" "${VGPU_LICENSING_BACKUP_DIR}/gridd.conf" || return 1
+    if [ -f "${VGPU_GRIDD_CONF}" ]; then
+        cp -a "${VGPU_GRIDD_CONF}" "${VGPU_LICENSING_BACKUP_DIR}/gridd.conf" || return 1
+    fi
     if [ -d "${VGPU_GRIDD_TOKEN_DIR}" ]; then
         cp -a "${VGPU_GRIDD_TOKEN_DIR}" "${VGPU_LICENSING_BACKUP_DIR}/ClientConfigToken" || return 1
     fi
 }
 
 _restore_vgpu_licensing_config() {
-    cp -a "${VGPU_LICENSING_BACKUP_DIR}/gridd.conf" "${VGPU_GRIDD_CONF}" || return 1
+    if [ -f "${VGPU_LICENSING_BACKUP_DIR}/gridd.conf" ]; then
+        cp -a "${VGPU_LICENSING_BACKUP_DIR}/gridd.conf" "${VGPU_GRIDD_CONF}" || return 1
+    else
+        rm -f "${VGPU_GRIDD_CONF}" || return 1
+    fi
+    rm -rf "${VGPU_GRIDD_TOKEN_DIR}" || return 1
     if [ -d "${VGPU_LICENSING_BACKUP_DIR}/ClientConfigToken" ]; then
-        cp -a "${VGPU_LICENSING_BACKUP_DIR}/ClientConfigToken/." "${VGPU_GRIDD_TOKEN_DIR}/" || return 1
+        cp -a "${VGPU_LICENSING_BACKUP_DIR}/ClientConfigToken" "${VGPU_GRIDD_TOKEN_DIR}" || return 1
     fi
 }
 
@@ -490,21 +497,27 @@ _start_nvidia_gridd() {
     LD_LIBRARY_PATH="${VGPU_GRIDD_LD_LIBRARY_PATH}" nvidia-gridd
 }
 
-_nvidia_gridd_running() {
+# The driver pod uses hostPID, so a stale pid file can name an unrelated host process.
+_nvidia_gridd_pid() {
     local pid
     [ -f "${VGPU_GRIDD_PID_FILE}" ] || return 1
     pid=$(< "${VGPU_GRIDD_PID_FILE}")
     [ -n "${pid}" ] || return 1
-    kill -0 "${pid}" 2> /dev/null
+    [ "$(cat "/proc/${pid}/comm" 2> /dev/null)" = "nvidia-gridd" ] || return 1
+    echo "${pid}"
+}
+
+_nvidia_gridd_running() {
+    _nvidia_gridd_pid > /dev/null
 }
 
 _start_nvidia_gridd_and_wait() {
-    local remaining=100
+    local remaining_checks=100
     _start_nvidia_gridd
-    while [ "${remaining}" -gt 0 ]; do
+    while [ "${remaining_checks}" -gt 0 ]; do
         _nvidia_gridd_running && return 0
         sleep 0.1
-        remaining=$(( remaining - 1 ))
+        remaining_checks=$(( remaining_checks - 1 ))
     done
     return 1
 }
@@ -512,29 +525,29 @@ _start_nvidia_gridd_and_wait() {
 # SIGTERM only: a clean exit returns the license to the server, while SIGKILL can
 # leave the seat held until the lease expires.
 _stop_nvidia_gridd() {
-    local pid remaining=50
-    [ -f "${VGPU_GRIDD_PID_FILE}" ] || return 0
-    pid=$(< "${VGPU_GRIDD_PID_FILE}")
-    [ -n "${pid}" ] || return 0
+    local pid remaining_checks=50
+    if ! pid=$(_nvidia_gridd_pid); then
+        rm -f "${VGPU_GRIDD_PID_FILE}"
+        return 0
+    fi
 
     echo "Stopping nvidia-gridd (pid ${pid})..."
     kill -SIGTERM "${pid}" 2> /dev/null || true
-    while [ "${remaining}" -gt 0 ]; do
-        if ! kill -0 "${pid}" 2> /dev/null; then
+    while [ "${remaining_checks}" -gt 0 ]; do
+        if ! _nvidia_gridd_running; then
             rm -f "${VGPU_GRIDD_PID_FILE}"
             return 0
         fi
         sleep 0.1
-        remaining=$(( remaining - 1 ))
+        remaining_checks=$(( remaining_checks - 1 ))
     done
 
     echo "WARNING: nvidia-gridd (pid ${pid}) did not stop within 5s" >&2
     return 1
 }
 
-# Never fails the pod: exiting would unload the driver and evict every GPU workload
-# on the node. A configuration that keeps nvidia-gridd from starting stays recorded
-# as applied, so it is rolled back once rather than retried in a loop.
+# Never fails the pod: exiting would unload the driver and evict every GPU workload on the node.
+# A config that keeps nvidia-gridd from starting stays recorded as applied, so it is not retried in a loop.
 _reload_vgpu_licensing_config() {
     local previous_digest="${VGPU_LICENSING_APPLIED_DIGEST}"
 
@@ -561,10 +574,10 @@ _reload_vgpu_licensing_config() {
     fi
 
     echo "ERROR: nvidia-gridd did not start with the new vGPU licensing configuration" >&2
-    [ -z "${VGPU_LICENSE_WATCHER_STOPPING}" ] || return 0
+    [ -z "${VGPU_LICENSING_WATCHER_STOPPING}" ] || return 0
     echo "ERROR: restoring the previous vGPU licensing configuration" >&2
     _restore_vgpu_licensing_config
-    if _start_nvidia_gridd_and_wait; then
+    if _nvidia_gridd_running || _start_nvidia_gridd_and_wait; then
         VGPU_GRIDD_START_PENDING=""
         echo "ERROR: nvidia-gridd is running with the previous vGPU licensing configuration until the configuration is fixed" >&2
     else
@@ -573,45 +586,44 @@ _reload_vgpu_licensing_config() {
     fi
 }
 
-# Sleeps in one second steps so a stop request is noticed promptly, and fails once
-# the watcher has been asked to stop.
-_vgpu_license_watcher_sleep() {
-    local remaining="$1"
-    while [ "${remaining}" -gt 0 ]; do
-        [ -z "${VGPU_LICENSE_WATCHER_STOPPING}" ] || return 1
+# Fails once the watcher has been asked to stop.
+_vgpu_licensing_watcher_sleep() {
+    local remaining_seconds="$1"
+    while [ "${remaining_seconds}" -gt 0 ]; do
+        [ -z "${VGPU_LICENSING_WATCHER_STOPPING}" ] || return 1
         sleep 1
-        remaining=$(( remaining - 1 ))
+        remaining_seconds=$(( remaining_seconds - 1 ))
     done
-    [ -z "${VGPU_LICENSE_WATCHER_STOPPING}" ]
+    [ -z "${VGPU_LICENSING_WATCHER_STOPPING}" ]
 }
 
 # kubelet updates every node within the same minute or two, so spread the restarts
 # to avoid a burst of requests at the license server.
-_vgpu_license_reload_jitter() {
-    local jitter=$(( RANDOM % $1 ))
-    echo "Waiting ${jitter}s before reloading the vGPU licensing configuration"
-    _vgpu_license_watcher_sleep "${jitter}"
+_vgpu_licensing_reload_jitter() {
+    local jitter_seconds=$(( RANDOM % $1 ))
+    echo "Waiting ${jitter_seconds}s before reloading the vGPU licensing configuration"
+    _vgpu_licensing_watcher_sleep "${jitter_seconds}"
 }
 
-_vgpu_license_watcher() {
-    # An error must never reach the parent shell, and xtrace would log every second.
+_vgpu_licensing_watcher() {
+    # Keep running after a failed command, and keep the RHEL entrypoints' xtrace out of the loop.
     set +eux
-    local interval current_digest
+    local reload_interval_seconds current_digest
 
-    VGPU_LICENSE_WATCHER_STOPPING=""
+    VGPU_LICENSING_WATCHER_STOPPING=""
     VGPU_GRIDD_START_PENDING=""
     # Only set a flag, so an nvidia-gridd restart in progress finishes before the watcher exits.
-    trap 'VGPU_LICENSE_WATCHER_STOPPING=yes' TERM INT HUP QUIT
+    trap 'VGPU_LICENSING_WATCHER_STOPPING=yes' TERM INT HUP QUIT
 
-    interval="${VGPU_LICENSE_RELOAD_INTERVAL:-30}"
-    if ! [[ "${interval}" =~ ^[1-9][0-9]{0,8}$ ]]; then
-        echo "WARNING: ignoring invalid VGPU_LICENSE_RELOAD_INTERVAL='${interval}', using 30" >&2
-        interval=30
+    reload_interval_seconds="${VGPU_LICENSE_RELOAD_INTERVAL:-30}"
+    if ! [[ "${reload_interval_seconds}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+        echo "WARNING: ignoring invalid VGPU_LICENSE_RELOAD_INTERVAL='${reload_interval_seconds}', using 30" >&2
+        reload_interval_seconds=30
     fi
-    echo "Watching the vGPU licensing configuration for changes every ${interval}s"
+    echo "Watching the vGPU licensing configuration for changes every ${reload_interval_seconds}s"
 
-    while _vgpu_license_watcher_sleep "${interval}"; do
-        if [ -n "${VGPU_GRIDD_START_PENDING}" ] && _start_nvidia_gridd_and_wait; then
+    while _vgpu_licensing_watcher_sleep "${reload_interval_seconds}"; do
+        if [ -n "${VGPU_GRIDD_START_PENDING}" ] && { _nvidia_gridd_running || _start_nvidia_gridd_and_wait; }; then
             VGPU_GRIDD_START_PENDING=""
             echo "nvidia-gridd is running again"
         fi
@@ -620,14 +632,14 @@ _vgpu_license_watcher() {
         [ "${current_digest}" != "${VGPU_LICENSING_APPLIED_DIGEST}" ] || continue
 
         echo "Detected a change in the vGPU licensing configuration"
-        _vgpu_license_reload_jitter "${interval}" || break
+        _vgpu_licensing_reload_jitter "${reload_interval_seconds}" || break
         _reload_vgpu_licensing_config
     done
 
     echo "vGPU licensing configuration watcher stopped"
 }
 
-_start_vgpu_license_watcher() {
+_start_vgpu_licensing_watcher() {
     if [ "${VGPU_LICENSE_AUTO_RELOAD:-true}" != "true" ]; then
         echo "Automatic vGPU licensing configuration reload is disabled, not starting the watcher"
         return 0
@@ -637,26 +649,26 @@ _start_vgpu_license_watcher() {
         return 0
     fi
 
-    _vgpu_license_watcher &
-    VGPU_LICENSE_WATCHER_PID=$!
-    echo "Started the vGPU licensing configuration watcher (pid ${VGPU_LICENSE_WATCHER_PID})"
+    _vgpu_licensing_watcher &
+    VGPU_LICENSING_WATCHER_PID=$!
+    echo "Started the vGPU licensing configuration watcher (pid ${VGPU_LICENSING_WATCHER_PID})"
 }
 
-_stop_vgpu_license_watcher() {
-    local pid="${VGPU_LICENSE_WATCHER_PID}" remaining=300
-    VGPU_LICENSE_WATCHER_PID=""
+_stop_vgpu_licensing_watcher() {
+    local pid="${VGPU_LICENSING_WATCHER_PID}" remaining_checks=300
+    VGPU_LICENSING_WATCHER_PID=""
     [ -n "${pid}" ] || return 0
     kill -0 "${pid}" 2> /dev/null || return 0
 
     echo "Stopping the vGPU licensing configuration watcher (pid ${pid})..."
     kill -SIGTERM "${pid}" 2> /dev/null || true
-    while [ "${remaining}" -gt 0 ]; do
+    while [ "${remaining_checks}" -gt 0 ]; do
         if ! kill -0 "${pid}" 2> /dev/null; then
             wait "${pid}" 2> /dev/null || true
             return 0
         fi
         sleep 0.1
-        remaining=$(( remaining - 1 ))
+        remaining_checks=$(( remaining_checks - 1 ))
     done
 
     echo "WARNING: the vGPU licensing configuration watcher (pid ${pid}) did not stop, killing it" >&2
@@ -666,7 +678,7 @@ _stop_vgpu_license_watcher() {
 
 _shutdown() {
     # Stop the watcher first so it cannot restart nvidia-gridd while _unload_driver stops it.
-    _stop_vgpu_license_watcher
+    _stop_vgpu_licensing_watcher
 
     if _unload_driver; then
         _unmount_rootfs
