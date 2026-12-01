@@ -843,7 +843,9 @@ _vgpu_licensing_watcher() {
     echo "Watching the vGPU licensing configuration for changes every ${reload_interval_seconds}s"
 
     while _vgpu_licensing_watcher_sleep "${reload_interval_seconds}"; do
-        if [ -n "${VGPU_LICENSING_RECOVERY_PENDING}" ] && _recover_vgpu_licensing_config; then
+        # Hold off new reloads until the last working config is back, so its backup is kept.
+        if [ -n "${VGPU_LICENSING_RECOVERY_PENDING}" ]; then
+            _recover_vgpu_licensing_config || continue
             VGPU_LICENSING_RECOVERY_PENDING=""
             echo "nvidia-gridd is running again with the previous vGPU licensing configuration"
         fi
