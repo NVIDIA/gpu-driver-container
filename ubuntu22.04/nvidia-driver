@@ -706,6 +706,12 @@ _stop_nvidia_gridd() {
     return 1
 }
 
+# Puts the last working config back and makes sure nvidia-gridd runs with it.
+_recover_vgpu_licensing_config() {
+    _restore_vgpu_licensing_config || return 1
+    _nvidia_gridd_running || _start_nvidia_gridd_and_wait
+}
+
 # Never fails the pod: exiting would unload the driver and evict every GPU workload on the node.
 # A config that keeps nvidia-gridd from starting stays recorded as applied, so it is not retried in a loop.
 _reload_vgpu_licensing_config() {
@@ -717,18 +723,18 @@ _reload_vgpu_licensing_config() {
     fi
     if ! _copy_vgpu_licensing_config; then
         echo "ERROR: could not install the new vGPU licensing configuration, retrying on the next poll" >&2
-        _restore_vgpu_licensing_config
+        _recover_vgpu_licensing_config || VGPU_LICENSING_RECOVERY_PENDING="yes"
         return 0
     fi
     if ! _stop_nvidia_gridd; then
         echo "ERROR: nvidia-gridd did not stop, retrying on the next poll" >&2
         VGPU_LICENSING_APPLIED_DIGEST="${previous_digest}"
-        _restore_vgpu_licensing_config
+        _recover_vgpu_licensing_config || VGPU_LICENSING_RECOVERY_PENDING="yes"
         return 0
     fi
 
     if _start_nvidia_gridd_and_wait; then
-        VGPU_GRIDD_START_PENDING=""
+        VGPU_LICENSING_RECOVERY_PENDING=""
         echo "Reloaded the vGPU licensing configuration and restarted nvidia-gridd"
         return 0
     fi
@@ -736,13 +742,12 @@ _reload_vgpu_licensing_config() {
     echo "ERROR: nvidia-gridd did not start with the new vGPU licensing configuration" >&2
     [ -z "${VGPU_LICENSING_WATCHER_STOPPING}" ] || return 0
     echo "ERROR: restoring the previous vGPU licensing configuration" >&2
-    _restore_vgpu_licensing_config
-    if _nvidia_gridd_running || _start_nvidia_gridd_and_wait; then
-        VGPU_GRIDD_START_PENDING=""
+    if _recover_vgpu_licensing_config; then
+        VGPU_LICENSING_RECOVERY_PENDING=""
         echo "ERROR: nvidia-gridd is running with the previous vGPU licensing configuration until the configuration is fixed" >&2
     else
-        VGPU_GRIDD_START_PENDING="yes"
-        echo "ERROR: nvidia-gridd is not running, retrying on the next poll; the driver and running GPU workloads are unaffected" >&2
+        VGPU_LICENSING_RECOVERY_PENDING="yes"
+        echo "ERROR: could not recover nvidia-gridd with the previous vGPU licensing configuration, retrying on the next poll; the driver and running GPU workloads are unaffected" >&2
     fi
 }
 
@@ -771,7 +776,7 @@ _vgpu_licensing_watcher() {
     local reload_interval_seconds current_digest
 
     VGPU_LICENSING_WATCHER_STOPPING=""
-    VGPU_GRIDD_START_PENDING=""
+    VGPU_LICENSING_RECOVERY_PENDING=""
     # Only set a flag, so an nvidia-gridd restart in progress finishes before the watcher exits.
     trap 'VGPU_LICENSING_WATCHER_STOPPING=yes' TERM INT HUP QUIT
 
@@ -783,9 +788,9 @@ _vgpu_licensing_watcher() {
     echo "Watching the vGPU licensing configuration for changes every ${reload_interval_seconds}s"
 
     while _vgpu_licensing_watcher_sleep "${reload_interval_seconds}"; do
-        if [ -n "${VGPU_GRIDD_START_PENDING}" ] && { _nvidia_gridd_running || _start_nvidia_gridd_and_wait; }; then
-            VGPU_GRIDD_START_PENDING=""
-            echo "nvidia-gridd is running again"
+        if [ -n "${VGPU_LICENSING_RECOVERY_PENDING}" ] && _recover_vgpu_licensing_config; then
+            VGPU_LICENSING_RECOVERY_PENDING=""
+            echo "nvidia-gridd is running again with the previous vGPU licensing configuration"
         fi
 
         current_digest="$(_vgpu_licensing_digest)"
