@@ -130,8 +130,28 @@ imex_install() {
   dnf versionlock add nvidia-imex
 }
 
+setup_local_driver_repo() {
+  local rpms
+  rpms=(/tmp/local-driver/local-repo/*.rpm)
+  if [ "${#rpms[@]}" -ne 1 ] || [ ! -f "${rpms[0]}" ]; then
+    echo "LOCAL_DRIVER=true but expected exactly one local driver repo package for ${DRIVER_VERSION} (${TARGETARCH}) in drivers/" >&2
+    exit 1
+  fi
+  LOCAL_DRIVER_REPO_PKG=$(rpm -qp --queryformat '%{NAME}' "${rpms[0]}")
+  rpm -i "${rpms[0]}"
+}
+
+remove_local_driver_repo() {
+  rpm -e "${LOCAL_DRIVER_REPO_PKG}"
+  rm -rf "/var/${LOCAL_DRIVER_REPO_PKG:?}"
+}
+
 extra_pkgs_install() {
   if [ "$DRIVER_TYPE" != "vgpu" ]; then
+      if [ "$LOCAL_DRIVER" = "true" ]; then
+        setup_local_driver_repo
+      fi
+
       if [ "${DRIVER_BRANCH}" -ge "615" ]; then
         DRIVER_MODULE_STREAM="${DRIVER_BRANCH}-open"
       else
@@ -145,12 +165,20 @@ extra_pkgs_install() {
       nvsdm_install
       nvlink5_pkgs_install
       imex_install
+
+      if [ "$LOCAL_DRIVER" = "true" ]; then
+        remove_local_driver_repo
+      fi
+
       rm -rf /usr/share/doc/*
       dnf clean all
   fi
 }
 
 setup_cuda_repo() {
+    if [ "$LOCAL_DRIVER" = "true" ]; then
+        return 0
+    fi
     OS_ARCH=${TARGETARCH/amd64/x86_64} && OS_ARCH=${OS_ARCH/arm64/sbsa};
     dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/${OS_ARCH}/cuda-rhel8.repo
 }

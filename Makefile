@@ -14,6 +14,7 @@
 
 BUILD_MULTI_ARCH_IMAGES ?= no
 DOCKER ?= docker
+LOCAL_DRIVER ?= false
 BUILDX =
 ifeq ($(BUILD_MULTI_ARCH_IMAGES), true)
 BUILDX = buildx
@@ -178,6 +179,7 @@ $(DRIVER_BUILD_TARGETS):
 				--build-arg CVE_UPDATES="$(CVE_UPDATES)" \
 				--build-arg GIT_COMMIT="$(GIT_COMMIT)" \
 				--build-arg DIST="$(DIST)" \
+				--build-arg LOCAL_DRIVER="$(LOCAL_DRIVER)" \
 				--build-arg BUILD_TIMESTAMP="$(shell date -u +"%Y-%m-%dT%H:%M:%SZ")" \
 				$(DOCKER_BUILD_ARGS) \
 				--file $(DOCKERFILE) \
