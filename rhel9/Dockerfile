@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=registry.access.redhat.com/ubi9/ubi:9.9-1795197514
+ARG BASE_IMAGE=registry.access.redhat.com/ubi9/ubi:9.9-1796198050
 ARG LOCAL_DRIVER=false
 FROM ${BASE_IMAGE} as build
 
