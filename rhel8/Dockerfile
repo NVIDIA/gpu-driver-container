@@ -1,4 +1,5 @@
 ARG BASE_IMAGE=registry.access.redhat.com/ubi8/ubi:8.10-1795422943
+ARG LOCAL_DRIVER=false
 FROM ${BASE_IMAGE} as build
 
 ARG TARGETARCH
@@ -26,6 +27,23 @@ RUN if [ "$DRIVER_TYPE" = "vgpu" ]; then \
     cd driver/vgpu/src && \
     go build -o vgpu-util && \
     mv vgpu-util /work; fi
+
+FROM scratch AS local-driver-amd64
+ARG DRIVER_VERSION
+COPY drivers/NVIDIA-Linux-x86_64-${DRIVER_VERSION}.run /drivers/
+COPY drivers/nvidia-driver-local-repo-rhel8-${DRIVER_VERSION}-*.x86_64.rpm /local-repo/
+
+FROM scratch AS local-driver-arm64
+ARG DRIVER_VERSION
+COPY drivers/NVIDIA-Linux-aarch64-${DRIVER_VERSION}.run /drivers/
+COPY drivers/nvidia-driver-local-repo-rhel8-${DRIVER_VERSION}-*.aarch64.rpm /local-repo/
+
+FROM local-driver-${TARGETARCH} AS local-driver-true
+
+FROM scratch AS local-driver-false
+COPY drivers/ /drivers/
+
+FROM local-driver-${LOCAL_DRIVER} AS drivers
 
 FROM ${BASE_IMAGE}
 
@@ -57,6 +75,7 @@ ARG DISABLE_VGPU_VERSION_CHECK=true
 ENV DISABLE_VGPU_VERSION_CHECK=$DISABLE_VGPU_VERSION_CHECK
 # Avoid dependency of container-toolkit for driver container
 ENV NVIDIA_VISIBLE_DEVICES=void
+ARG LOCAL_DRIVER=false
 
 ADD install.sh /tmp/
 
@@ -72,16 +91,17 @@ RUN sh /tmp/install.sh depinstall && \
     chmod +x /usr/local/bin/donkey /usr/local/bin/extract-vmlinux && \
     ln -s /sbin/ldconfig /sbin/ldconfig.real
 
-ADD drivers drivers/
+COPY --from=drivers /drivers/ drivers/
 
-RUN if [ "$DRIVER_TYPE" != "vgpu" ]; then \
+RUN if [ "$DRIVER_TYPE" != "vgpu" ] && [ "$LOCAL_DRIVER" != "true" ]; then \
     cd drivers && \
     DRIVER_ARCH=${TARGETARCH/amd64/x86_64} && DRIVER_ARCH=${DRIVER_ARCH/arm64/aarch64} && \
     curl -fSsl -O $BASE_URL/$DRIVER_VERSION/NVIDIA-Linux-$DRIVER_ARCH-$DRIVER_VERSION.run && \
     chmod +x  NVIDIA-Linux-$DRIVER_ARCH-$DRIVER_VERSION.run; fi
 
 # Fetch the installer, fabricmanager, libnvidia-nscq, libnvsdm, imex packages
-RUN sh /tmp/install.sh extrapkgsinstall
+RUN --mount=type=bind,from=drivers,target=/tmp/local-driver \
+    sh /tmp/install.sh extrapkgsinstall
 
 COPY nvidia-driver /usr/local/bin
 COPY ocp_dtk_entrypoint /usr/local/bin

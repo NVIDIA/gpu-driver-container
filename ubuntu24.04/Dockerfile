@@ -1,4 +1,5 @@
 ARG BASE_IMAGE=ubuntu:noble-20261110.1
+ARG LOCAL_DRIVER=false
 
 FROM ${BASE_IMAGE} AS build
 
@@ -42,6 +43,23 @@ RUN if [ "$DRIVER_TYPE" = "vgpu" ]; then \
     go build -o vgpu-util && \
     mv vgpu-util /work; fi
 
+FROM scratch AS local-driver-amd64
+ARG DRIVER_VERSION
+COPY drivers/NVIDIA-Linux-x86_64-${DRIVER_VERSION}.run /drivers/
+COPY drivers/nvidia-driver-local-repo-ubuntu2404-${DRIVER_VERSION}_*_amd64.deb /local-repo/
+
+FROM scratch AS local-driver-arm64
+ARG DRIVER_VERSION
+COPY drivers/NVIDIA-Linux-aarch64-${DRIVER_VERSION}.run /drivers/
+COPY drivers/nvidia-driver-local-repo-ubuntu2404-${DRIVER_VERSION}_*_arm64.deb /local-repo/
+
+FROM local-driver-${TARGETARCH} AS local-driver-true
+
+FROM scratch AS local-driver-false
+COPY drivers/ /drivers/
+
+FROM local-driver-${LOCAL_DRIVER} AS drivers
+
 FROM ${BASE_IMAGE}
 
 SHELL ["/bin/bash", "-c"]
@@ -65,6 +83,7 @@ ENV VGPU_LICENSE_SERVER_TYPE=$VGPU_LICENSE_SERVER_TYPE
 ARG DISABLE_VGPU_VERSION_CHECK=true
 ENV DISABLE_VGPU_VERSION_CHECK=$DISABLE_VGPU_VERSION_CHECK
 ENV NVIDIA_VISIBLE_DEVICES=void
+ARG LOCAL_DRIVER=false
 
 RUN echo 'debconf debconf/frontend select Noninteractive' | debconf-set-selections
 
@@ -79,14 +98,15 @@ COPY nvidia-driver /usr/local/bin
 
 COPY --from=build /work/vgpu-util* /usr/local/bin
 
-ADD drivers drivers/
+COPY --from=drivers /drivers/ drivers/
 
-# Fetch the installer, fabricmanager and libnvidia-nscq automatically for passthrough/baremetal types
-RUN if [ "$DRIVER_TYPE" != "vgpu" ]; then \
+# Fetch the installer, fabricmanager and libnvidia-nscq automatically for passthrough/baremetal types unless LOCAL_DRIVER=true
+RUN if [ "$DRIVER_TYPE" != "vgpu" ] && [ "$LOCAL_DRIVER" != "true" ]; then \
     cd drivers && \
     /tmp/install.sh download_installer; fi
 
-RUN /tmp/install.sh extra_pkgs_install
+RUN --mount=type=bind,from=drivers,target=/tmp/local-driver \
+    /tmp/install.sh extra_pkgs_install
 
 WORKDIR  /drivers
 
