@@ -81,6 +81,8 @@ while (( SECONDS < deadline )); do
     if gpu=$(pod "$gpu_ns" "$gpu_selector") && doca=$(pod "$doca_ns" "$doca_selector"); then
         new_gpu=${gpu#*$'\t'}
         new_doca=${doca#*$'\t'}
+        # The reported DOCA-only trigger serializes DOCA recovery and replaces the
+        # CUDA pod. Checking its UID prevents an early pass on the original pod.
         if [[ "$require_reuse" == false || "$new_gpu" != "$old_gpu" ]] &&
            [[ "$mode" != both && "$mode" != doca || "$new_doca" != "$old_doca" ]] &&
            check_gds "${gpu%$'\t'*}" "$require_reuse"; then

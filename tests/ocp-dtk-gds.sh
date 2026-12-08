@@ -11,6 +11,7 @@ for name in nvidia nvidia_uvm nvidia_modeset; do
     mkdir -p "$modules/$name"
     echo 0 > "$modules/$name/refcnt"
 done
+echo 595.71.05 > "$modules/nvidia/version"
 
 docker run --rm -i --network none --cap-drop ALL \
     -v "$repo:/repo:ro" -v "$modules:/sys/module:ro" \
@@ -26,6 +27,17 @@ chmod u+w /usr/bin
 touch "$root/vmlinuz" "$root/modules.dep" /tmp/install.sh /usr/local/bin/{extract-vmlinux,vgpu-util} /usr/bin/unzboot
 touch /usr/src/nvidia-test/nv-p2p.c
 
+cat > "/drivers/NVIDIA-Linux-x86_64-$DRIVER_VERSION.run" <<'RUNFILE'
+#!/bin/sh
+set -eu
+test "$1" = -x
+tree="NVIDIA-Linux-x86_64-$DRIVER_VERSION"
+mkdir -p "$tree/kernel-open/nvidia" "$tree/kernel/nvidia"
+echo open > "$tree/kernel-open/flavor"
+echo proprietary > "$tree/kernel/flavor"
+touch "$tree/kernel-open/nvidia/nv-p2p.c" "$tree/kernel/nvidia/nv-p2p.c"
+RUNFILE
+
 cat > /usr/local/bin/nvidia-driver <<'STUB'
 #!/bin/bash
 echo "$1" >> /tmp/driver-actions
@@ -33,10 +45,22 @@ if [[ "$1" == build ]]; then
     echo fixture > "/lib/modules/$(uname -r)/kernel/drivers/video/nvidia.ko"
 fi
 STUB
+cat > /stubs/cat <<'STUB'
+#!/bin/bash
+if [[ "$1" == /proc/driver/nvidia/version ]]; then
+    exec /usr/bin/cat /tmp/nvidia-version
+fi
+exec /usr/bin/cat "$@"
+STUB
 cat > /stubs/make <<'STUB'
 #!/bin/bash
 set -eu
 case "$2" in
+    /usr/src/nvidia-"$DRIVER_VERSION")
+        [[ "$1" == -C && "${!#}" == modules && " $* " == *" NV_KERNEL_MODULES=nvidia "* ]]
+        [[ " $* " == *" KERNEL_UNAME=$(uname -r) "* && "$(< "$2/flavor")" == "$TEST_KERNEL_FLAVOR" ]]
+        echo gpu-inputs >> /tmp/driver-actions
+        echo fixture-gpu > "$2/nvidia.ko" ;;
     */gds-nvidia-fs/src)
         test -s "/lib/modules/$(uname -r)/updates/dkms/nvidia.ko"
         if [[ ! -f /tmp/omit-object ]]; then echo fixture-nvfs > "$2/nvidia-fs.ko"; fi ;;
@@ -71,6 +95,13 @@ reset_pod() {
     : > /tmp/driver-actions
 }
 for variant in rhel8 rhel9 rhel10; do
+    if [[ "$variant" == rhel8 ]]; then
+        export TEST_KERNEL_FLAVOR=proprietary
+        echo "NVRM version: NVIDIA UNIX x86_64 Kernel Module  $DRIVER_VERSION" > /tmp/nvidia-version
+    else
+        export TEST_KERNEL_FLAVOR=open
+        echo "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  $DRIVER_VERSION" > /tmp/nvidia-version
+    fi
     cp "/repo/$variant/"{ocp_dtk_entrypoint,common.sh} /usr/local/bin/
     reset_pod
     echo "$DRIVER_CONFIG_DIGEST" > /run/nvidia/nvidia-driver.state
@@ -95,8 +126,8 @@ for variant in rhel8 rhel9 rhel10; do
     touch "$shared/gds-nvidia-fs/src/Makefile"
     await_file "$shared/nvidia_fs_built"
     [[ "$(< "$shared/gds-nvidia-fs/src/nvidia-fs.ko")" == fixture-nvfs ]]
-    [[ "$(awk '$0=="build" {n++} END{print n+0}' /tmp/driver-actions)" == 1 ]]
-    ! grep -qx load /tmp/driver-actions || exit 1
+    [[ "$(< /tmp/driver-actions)" == $'init\ninit\ngpu-inputs' ]]
+    [[ "$(< "$root/updates/dkms/nvidia.ko")" == fixture-gpu ]]
     stop_toolkit
 
     # Reject a stale completion file and a compiler that produced no object.
@@ -111,6 +142,8 @@ for variant in rhel8 rhel9 rhel10; do
     [[ -s "$shared/gds-nvidia-fs/src/nvidia-fs.ko" ]]
     stop_toolkit
 
+    # Cold paths still test a clean toolkit filesystem in this single container.
+    rm -rf "$root/updates/dkms"
     for state in changed missing; do
         reset_pod
         if [[ "$state" == changed ]]; then
