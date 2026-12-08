@@ -25,12 +25,15 @@ nv-ctr-run-with-dtk() {
         exec bash -x nvidia-driver init
     fi
 
+    local install_mode=build
     if _should_skip_kernel_module_reload; then
-        echo "The NVIDIA driver is already loaded with the desired configuration, skipping kernel module build and proceeding with userspace-only install"
-        exec bash -x nvidia-driver init
+        if ! _gpu_direct_storage_enabled; then
+            echo "The NVIDIA driver is already loaded with the desired configuration, skipping kernel module build and proceeding with userspace-only install"
+            exec bash -x nvidia-driver init
+        fi
+        echo "Reusing the NVIDIA GPU driver and preparing the toolkit for GDS"
+        install_mode=reuse
     fi
-
-    echo "Fast path not detected: building driver and modules"
 
     if [[ ! -f "$DRIVER_TOOLKIT_SHARED_DIR/dir_prepared" ]]; then
         cp -r \
@@ -44,8 +47,14 @@ nv-ctr-run-with-dtk() {
            "$DRIVER_TOOLKIT_SHARED_DIR/"
 
         env | sed 's/=/="/' | sed 's/$/"/' > "$DRIVER_TOOLKIT_SHARED_DIR/env"
+    fi
 
-        touch "$DRIVER_TOOLKIT_SHARED_DIR/dir_prepared"
+    # Publish the install decision and configuration together, after the
+    # complete toolkit context is in the current Pod's emptyDir.
+    printf '%s %s\n' "$install_mode" "${DRIVER_CONFIG_DIGEST:-}" > "$DRIVER_TOOLKIT_SHARED_DIR/dir_prepared.tmp"
+    mv -f "$DRIVER_TOOLKIT_SHARED_DIR/dir_prepared.tmp" "$DRIVER_TOOLKIT_SHARED_DIR/dir_prepared"
+    if [[ "$install_mode" == reuse ]]; then
+        exec bash -x nvidia-driver init
     fi
 
     set +x
@@ -92,14 +101,64 @@ nv-ctr-run-with-dtk() {
     exec bash -x nvidia-driver load
 }
 
+_build_gds() {
+    # The dkms package is not supplied or supported by Red Hat.
+    # DKMS packages for RHEL are available in the third-party EPEL (Extra Packages for Enterprise Linux) repository.
+    # see https://access.redhat.com/solutions/1132653
+    dnf install https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
+    dnf config-manager --enable epel
+    dnf install -y dkms redhat-lsb-core kmod binutils net-tools iputils libudev-devel libnl3-devel udev openssl-devel userspace-rcu libmount
+    dnf group install -y "Development Tools"
+
+    # Use the GPU modules built in this toolkit. A userspace-only driver
+    # root has no kernel modules for create_nv.symvers.sh to inspect.
+    mkdir -p "/lib/modules/${KERNEL_VERSION}/updates"
+    if [[ ! -d "/lib/modules/${KERNEL_VERSION}/updates/dkms" ]]; then
+        ln -sfnT "../kernel/drivers/video" "/lib/modules/${KERNEL_VERSION}/updates/dkms"
+    fi
+
+    rm -f "$DRIVER_TOOLKIT_SHARED_DIR/nvidia_fs_built"
+    make -C "$DRIVER_TOOLKIT_SHARED_DIR/gds-nvidia-fs/src"
+    test -s "$DRIVER_TOOLKIT_SHARED_DIR/gds-nvidia-fs/src/nvidia-fs.ko"
+    touch "$DRIVER_TOOLKIT_SHARED_DIR/nvidia_fs_built"
+}
+
+_build_gdrcopy() (
+    local p2p_source
+    p2p_source=$(find /usr/src/nvidia-* -name nv-p2p.c -print -quit)
+    if [[ -z "$p2p_source" ]]; then
+        echo "Failed to find NVIDIA driver source, exiting." >&2
+        return 1
+    fi
+    export NVIDIA_SRC_DIR="${p2p_source%/*}"
+
+    # Build gdrdrv kernel module
+    rm -f "$DRIVER_TOOLKIT_SHARED_DIR/gdrcopy_built"
+    make -C "$DRIVER_TOOLKIT_SHARED_DIR/gdrcopy" driver
+    test -s "$DRIVER_TOOLKIT_SHARED_DIR/gdrcopy/src/gdrdrv/gdrdrv.ko"
+    touch "$DRIVER_TOOLKIT_SHARED_DIR/gdrcopy_built"
+)
+
+# On GPU driver reuse a sidecar can attach to its live module without
+# submitting sources. Service the other sidecar and any later restart
+# independently, even if neither needs a build at Pod startup.
+_gds_build_requested() {
+    _gpu_direct_storage_enabled && [[ -f "$DRIVER_TOOLKIT_SHARED_DIR/gds-nvidia-fs/src/Makefile" ]] &&
+        [[ ! -f "$DRIVER_TOOLKIT_SHARED_DIR/nvidia_fs_built" || ! -s "$DRIVER_TOOLKIT_SHARED_DIR/gds-nvidia-fs/src/nvidia-fs.ko" ]]
+}
+
+_gdrcopy_build_requested() {
+    _gdrcopy_enabled && [[ -f "$DRIVER_TOOLKIT_SHARED_DIR/gdrcopy/Makefile" ]] &&
+        [[ ! -f "$DRIVER_TOOLKIT_SHARED_DIR/gdrcopy_built" || ! -s "$DRIVER_TOOLKIT_SHARED_DIR/gdrcopy/src/gdrdrv/gdrdrv.ko" ]]
+}
+
 dtk-build-driver() {
     if [[ "${RHCOS_IMAGE_MISSING:-}" == "true" ]]; then
         echo "WARNING: 'istag/driver-toolkit:${RHCOS_VERSION} -n openshift' missing, nothing to do in openshift-driver-toolkit-ctr container"
         sleep inf
     fi
 
-    # Check if fast path is being used - if so, skip building and signal completion
-    if _should_skip_kernel_module_reload; then
+    if ! _gpu_direct_storage_enabled && _should_skip_kernel_module_reload; then
         echo "The NVIDIA driver is already loaded with the desired configuration, skipping build"
         echo "Signaling driver_built to the main container and sleeping forever..."
         touch "$DRIVER_TOOLKIT_SHARED_DIR/driver_build_started"
@@ -109,6 +168,13 @@ dtk-build-driver() {
         done
         echo "WARNING: driver_built flag disappeared"
         exit 0
+    fi
+
+    local reuse_gpu=false
+    if _gpu_direct_storage_enabled && [[ "$(< "$DRIVER_TOOLKIT_SHARED_DIR/dir_prepared")" == "reuse "?* ]]; then
+        reuse_gpu=true
+        touch "$DRIVER_TOOLKIT_SHARED_DIR/driver_build_started"
+        until _gds_build_requested || _gdrcopy_build_requested; do sleep 5; done
     fi
 
     if ! [[ -f "/lib/modules/$(uname -r)/vmlinuz" ]]; then
@@ -127,13 +193,13 @@ dtk-build-driver() {
     # in the Pod command/args
     touch "$DRIVER_TOOLKIT_SHARED_DIR/driver_build_started"
 
-    if [ -f "$DRIVER_TOOLKIT_SHARED_DIR/driver_built" ]; then
+    if [[ "$reuse_gpu" == false && -f "$DRIVER_TOOLKIT_SHARED_DIR/driver_built" ]]; then
         echo "NVIDIA drivers already generated, nothing to do ..."
 
-        while [ -f "$DRIVER_TOOLKIT_SHARED_DIR/driver_built" ]; do
+        while [[ -f "$DRIVER_TOOLKIT_SHARED_DIR/driver_built" ]] && ! _gds_build_requested && ! _gdrcopy_build_requested; do
             sleep 5
         done
-        echo "WARNING: driver_built flag disappeared, rebuilding the drivers ..."
+        echo "Rebuilding incomplete toolkit outputs"
     else
         echo "Start building nvidia.ko driver ..."
     fi
@@ -194,50 +260,6 @@ dtk-build-driver() {
     exit 1
     fi
 
-    if _gpu_direct_storage_enabled; then
-        echo "#"
-        echo "# Executing nvidia-fs driver build."
-        echo "#"
-        # The dkms package is not supplied or supported by Red Hat.
-        # DKMS packages for RHEL are available in the third-party EPEL (Extra Packages for Enterprise Linux) repository.
-        # see https://access.redhat.com/solutions/1132653
-        dnf install https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
-        dnf config-manager --enable epel
-        dnf install -y dkms redhat-lsb-core kmod binutils net-tools iputils libudev-devel libnl3-devel udev openssl-devel userspace-rcu libmount
-        dnf group install -y "Development Tools"
-
-        # Make nvidia driver sources accessible for building nvidia-fs
-        mkdir -p /lib/modules/${KERNEL_VERSION}/updates
-        ln -s /run/nvidia/driver/lib/modules/${KERNEL_VERSION}/kernel/drivers/video/ /lib/modules/${KERNEL_VERSION}/updates/dkms
-
-        # Install nvidia-fs
-	    make -C $DRIVER_TOOLKIT_SHARED_DIR/gds-nvidia-fs/src 
-        
-	    echo "#"
-        echo "# nvidia-fs build script completed."
-        echo "#"
-    fi
-
-    if _gdrcopy_enabled; then
-        echo "#"
-        echo "# Executing gdrcopy driver build."
-        echo "#"
-        # Make nvidia driver sources accessible for building nvidia-fs
-        nvidia_src_dir=$(find /usr/src/nvidia-* -name "nv-p2p.c" -print -quit | xargs dirname || echo "NVIDIA_DRIVER_MISSING" 2>/dev/null)
-        if [ "nvidia_src_dir" = "NVIDIA_DRIVER_MISSING" ]; then
-            echo "Failed to find NVIDIA driver source, exiting."
-            return 1
-        fi
-        export NVIDIA_SRC_DIR=$nvidia_src_dir
-
-        # Build gdrdrv kernel module
-        make -C $DRIVER_TOOLKIT_SHARED_DIR/gdrcopy driver
-
-        echo "#"
-        echo "# gdrcopy  build script completed."
-        echo "#"
-    fi
-
     MODULES_SHARED="${DRIVER_TOOLKIT_SHARED_DIR}/modules"
     mkdir -p "${MODULES_SHARED}"
 
@@ -267,20 +289,15 @@ dtk-build-driver() {
     # Copies modules location and dependency files
     cp /lib/modules/$(uname -r)/modules.* "${MODULES_SHARED}"
 
-    echo "NVIDIA drivers generated, inform nvidia-driver-ctr container about it and sleep forever."
-    touch "${DRIVER_TOOLKIT_SHARED_DIR}/driver_built"
-
-    if _gpu_direct_storage_enabled; then
-        echo "NVIDIA-FS drivers generated, inform nvidia-fs-driver-ctr container about it and sleep forever."
-        touch "${DRIVER_TOOLKIT_SHARED_DIR}/nvidia_fs_built"
+    if [[ "$reuse_gpu" == false ]]; then
+        if _gpu_direct_storage_enabled; then _build_gds; fi
+        if _gdrcopy_enabled; then _build_gdrcopy; fi
     fi
-
-	if _gdrcopy_enabled; then
-        echo "gdrcopy driver built, inform nvidia-gdrcopy-ctr container about it and sleep forever."
-        touch "${DRIVER_TOOLKIT_SHARED_DIR}/gdrcopy_built"
-    fi
+    touch "$DRIVER_TOOLKIT_SHARED_DIR/driver_built"
 
     while [ -f "$DRIVER_TOOLKIT_SHARED_DIR/driver_built" ]; do
+        if _gds_build_requested; then _build_gds; fi
+        if _gdrcopy_build_requested; then _build_gdrcopy; fi
         sleep 5
     done
 
