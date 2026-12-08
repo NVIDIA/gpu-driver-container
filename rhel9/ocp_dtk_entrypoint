@@ -109,8 +109,22 @@ nv-ctr-run-with-dtk() {
 # Compile its inputs from the matching runfile without invoking the installer.
 _build_peer_inputs() (
     local version archive sources flavor scratch banner
+    local drivers="$DRIVER_TOOLKIT_SHARED_DIR/drivers" modules="/lib/modules/$KERNEL_VERSION"
     version=$(< /sys/module/nvidia/version)
     archive="NVIDIA-Linux-${DRIVER_ARCH}-${version}"
+    # The guest package has a -grid suffix that the live module version omits.
+    # A vGPU image can also run in passthrough mode and carry both packages.
+    if [[ "${DRIVER_TYPE:-}" == vgpu && -f "$drivers/$archive-grid.run" ]]; then
+        local package_version="$DRIVER_VERSION" devices
+        if [[ ! -f "$drivers/$archive.run" ]]; then
+            package_version="$version-grid"
+        elif [[ "${DISABLE_VGPU_VERSION_CHECK:-false}" != true ]]; then
+            if devices=$("$DRIVER_TOOLKIT_SHARED_DIR/vgpu-util" count) && [[ "$devices" =~ ^NUM_OF_VGPU_DEVICES=[1-9][0-9]*$ ]]; then
+                package_version="$version-grid"
+            fi
+        fi
+        if [[ "$package_version" == "$version-grid" ]]; then archive+="-grid"; fi
+    fi
     banner=$(cat /proc/driver/nvidia/version)
     case "$banner" in
         *"Open Kernel Module"*) flavor=kernel-open ;;
@@ -121,12 +135,15 @@ _build_peer_inputs() (
     scratch=$(mktemp -d)
     trap 'rm -rf "$scratch"' EXIT
     cd "$scratch"
-    sh "$DRIVER_TOOLKIT_SHARED_DIR/drivers/$archive.run" -x
+    sh "$drivers/$archive.run" -x
     sources="/usr/src/nvidia-$version"
     mkdir -p "$sources"
     cp -a "$archive/$flavor/." "$sources/"
+    if [[ ! -d "$modules/build" ]]; then
+        ln -sfnT "/usr/src/kernels/$KERNEL_VERSION" "$modules/build"
+    fi
     make -C "$sources" -j"$(nproc)" KERNEL_UNAME="$KERNEL_VERSION" NV_KERNEL_MODULES=nvidia modules
-    install -D -m 0644 "$sources/nvidia.ko" "/lib/modules/$KERNEL_VERSION/updates/dkms/nvidia.ko"
+    install -D -m 0644 "$sources/nvidia.ko" "$modules/updates/dkms/nvidia.ko"
 )
 
 _build_gds() {

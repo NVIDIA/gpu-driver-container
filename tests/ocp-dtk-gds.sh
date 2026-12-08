@@ -22,7 +22,7 @@ root=/lib/modules/$(uname -r)
 export DRIVER_CONFIG_DIGEST=123456 DRIVER_VERSION=595.71.05 TARGETARCH=amd64
 export GDS_ENABLED=true GDRCOPY_ENABLED=false
 export PATH=/stubs:/usr/local/bin:$PATH
-mkdir -p "$root/kernel/drivers/video" "$shared" /drivers /stubs /run/nvidia /usr/src/nvidia-test
+mkdir -p "/usr/src/kernels/$(uname -r)" "$root/kernel/drivers/video" "$shared" /drivers /stubs /run/nvidia /usr/src/nvidia-test
 chmod u+w /usr/bin
 touch "$root/vmlinuz" "$root/modules.dep" /tmp/install.sh /usr/local/bin/{extract-vmlinux,vgpu-util} /usr/bin/unzboot
 touch /usr/src/nvidia-test/nv-p2p.c
@@ -31,12 +31,18 @@ cat > "/drivers/NVIDIA-Linux-x86_64-$DRIVER_VERSION.run" <<'RUNFILE'
 #!/bin/sh
 set -eu
 test "$1" = -x
-tree="NVIDIA-Linux-x86_64-$DRIVER_VERSION"
+tree=${0##*/}
+tree=${tree%.run}
+test "$tree" = "NVIDIA-Linux-x86_64-${DRIVER_VERSION}${TEST_RUNFILE_SUFFIX:-}"
 mkdir -p "$tree/kernel-open/nvidia" "$tree/kernel/nvidia"
 echo open > "$tree/kernel-open/flavor"
 echo proprietary > "$tree/kernel/flavor"
 touch "$tree/kernel-open/nvidia/nv-p2p.c" "$tree/kernel/nvidia/nv-p2p.c"
 RUNFILE
+cp "/drivers/NVIDIA-Linux-x86_64-$DRIVER_VERSION.run" /tmp/test-runfile
+cp /tmp/test-runfile "/drivers/NVIDIA-Linux-x86_64-$DRIVER_VERSION-grid.run"
+printf '#!/bin/sh\necho NUM_OF_VGPU_DEVICES=1\n' > /usr/local/bin/vgpu-util
+chmod +x /usr/local/bin/vgpu-util
 
 cat > /usr/local/bin/nvidia-driver <<'STUB'
 #!/bin/bash
@@ -59,6 +65,7 @@ case "$2" in
     /usr/src/nvidia-"$DRIVER_VERSION")
         [[ "$1" == -C && "${!#}" == modules && " $* " == *" NV_KERNEL_MODULES=nvidia "* ]]
         [[ " $* " == *" KERNEL_UNAME=$(uname -r) "* && "$(< "$2/flavor")" == "$TEST_KERNEL_FLAVOR" ]]
+        test -d "/lib/modules/$(uname -r)/build"
         echo gpu-inputs >> /tmp/driver-actions
         echo fixture-gpu > "$2/nvidia.ko" ;;
     */gds-nvidia-fs/src)
@@ -95,6 +102,12 @@ reset_pod() {
     : > /tmp/driver-actions
 }
 for variant in rhel8 rhel9 rhel10; do
+    cp /tmp/test-runfile "/drivers/NVIDIA-Linux-x86_64-$DRIVER_VERSION.run"
+    export DRIVER_TYPE=passthrough TEST_RUNFILE_SUFFIX=""
+    case "$variant" in
+        rhel8) export DRIVER_TYPE=vgpu TEST_RUNFILE_SUFFIX=-grid; rm "/drivers/NVIDIA-Linux-x86_64-$DRIVER_VERSION.run" ;;
+        rhel10) export DRIVER_TYPE=vgpu TEST_RUNFILE_SUFFIX=-grid ;;
+    esac
     if [[ "$variant" == rhel8 ]]; then
         export TEST_KERNEL_FLAVOR=proprietary
         echo "NVRM version: NVIDIA UNIX x86_64 Kernel Module  $DRIVER_VERSION" > /tmp/nvidia-version
