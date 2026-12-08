@@ -41,7 +41,11 @@ touch "$tree/kernel-open/nvidia/nv-p2p.c" "$tree/kernel/nvidia/nv-p2p.c"
 RUNFILE
 cp "/drivers/NVIDIA-Linux-x86_64-$DRIVER_VERSION.run" /tmp/test-runfile
 cp /tmp/test-runfile "/drivers/NVIDIA-Linux-x86_64-$DRIVER_VERSION-grid.run"
-printf '#!/bin/sh\necho NUM_OF_VGPU_DEVICES=1\n' > /usr/local/bin/vgpu-util
+cat > /usr/local/bin/vgpu-util <<'STUB'
+#!/bin/sh
+test "$1" = count || exit 1
+echo "NUM_OF_VGPU_DEVICES=${TEST_VGPU_COUNT:-0}"
+STUB
 chmod +x /usr/local/bin/vgpu-util
 
 cat > /usr/local/bin/nvidia-driver <<'STUB'
@@ -65,7 +69,7 @@ case "$2" in
     /usr/src/nvidia-"$DRIVER_VERSION")
         [[ "$1" == -C && "${!#}" == modules && " $* " == *" NV_KERNEL_MODULES=nvidia "* ]]
         [[ " $* " == *" KERNEL_UNAME=$(uname -r) "* && "$(< "$2/flavor")" == "$TEST_KERNEL_FLAVOR" ]]
-        test -d "/lib/modules/$(uname -r)/build"
+        [[ "/lib/modules/$(uname -r)/build" -ef "/usr/src/kernels/$(uname -r)" ]]
         echo gpu-inputs >> /tmp/driver-actions
         echo fixture-gpu > "$2/nvidia.ko" ;;
     */gds-nvidia-fs/src)
@@ -98,15 +102,20 @@ await_file() {
 }
 reset_pod() {
     rm -rf "$shared"
+    if [[ -L "$root/build" ]]; then rm "$root/build"; fi
     mkdir "$shared"
     : > /tmp/driver-actions
 }
-for variant in rhel8 rhel9 rhel10; do
+for scenario in rhel8:grid-only rhel9:passthrough rhel10:mixed-guest rhel10:mixed-passthrough; do
+    variant=${scenario%%:*}
     cp /tmp/test-runfile "/drivers/NVIDIA-Linux-x86_64-$DRIVER_VERSION.run"
-    export DRIVER_TYPE=passthrough TEST_RUNFILE_SUFFIX=""
-    case "$variant" in
-        rhel8) export DRIVER_TYPE=vgpu TEST_RUNFILE_SUFFIX=-grid; rm "/drivers/NVIDIA-Linux-x86_64-$DRIVER_VERSION.run" ;;
-        rhel10) export DRIVER_TYPE=vgpu TEST_RUNFILE_SUFFIX=-grid ;;
+    export DRIVER_TYPE=passthrough TEST_RUNFILE_SUFFIX="" TEST_VGPU_COUNT=0
+    case "${scenario#*:}" in
+        grid-only)
+            export DRIVER_TYPE=vgpu TEST_RUNFILE_SUFFIX=-grid TEST_VGPU_COUNT=1
+            rm "/drivers/NVIDIA-Linux-x86_64-$DRIVER_VERSION.run" ;;
+        mixed-guest) export DRIVER_TYPE=vgpu TEST_RUNFILE_SUFFIX=-grid TEST_VGPU_COUNT=1 ;;
+        mixed-passthrough) export DRIVER_TYPE=vgpu ;;
     esac
     if [[ "$variant" == rhel8 ]]; then
         export TEST_KERNEL_FLAVOR=proprietary
@@ -177,6 +186,6 @@ for variant in rhel8 rhel9 rhel10; do
         [[ "$(cat /tmp/driver-actions)" == $'build\nload' ]]
         stop_toolkit
     done
-    echo "PASS $variant"
+    echo "PASS $scenario"
 done
 CASES
