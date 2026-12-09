@@ -21,24 +21,25 @@ export PATH=$(pwd)/bin:${PATH}
 prefix="kernel-version-${DRIVER_BRANCH}-${LTS_KERNEL}"
 suffix="${KERNEL_FLAVOR}-${DIST}"
 
+PLATFORM="${PLATFORM_SUFFIX/-/}"
+[ -z "$PLATFORM" ] && PLATFORM=amd64
+
 artifact_dir="./kernel-version-artifacts"
-artifact_file=$(find "$artifact_dir" -maxdepth 1 -type f -name "${prefix}*-${suffix}.tar" | head -1)
-if [ -n "$artifact_file" ]; then
+KERNEL_VERSIONS_TO_TEST=()
+for artifact_file in "$artifact_dir"/"${prefix}"*-"${suffix}".tar; do
+    [[ -f "$artifact_file" ]] || continue
     tar -xf "$artifact_file" -C ./
     export $(grep -oE 'KERNEL_VERSION=[^ ]+' ./kernel_version.txt)
     rm -f kernel_version.txt
-fi
 
-# calculate driver tag
-status_nvcr=0
-status_ghcr=0
-PLATFORM=$(echo "${PLATFORM_SUFFIX}" | sed 's/-//')
-[ -z "$PLATFORM" ] && PLATFORM=amd64
-regctl manifest inspect nvcr.io/nvidia/driver:${DRIVER_BRANCH}-${KERNEL_VERSION}-${DIST} --platform=linux/${PLATFORM} > /dev/null 2>&1; status_nvcr=$?
-regctl manifest inspect ghcr.io/nvidia/driver:${DRIVER_BRANCH}-${KERNEL_VERSION}-${DIST} --platform=linux/${PLATFORM} > /dev/null 2>&1; status_ghcr=$?
+    if [[ "${INCLUDE_PUBLISHED_KERNELS:-}" == "true" ]]; then
+        KERNEL_VERSIONS_TO_TEST+=("$KERNEL_VERSION")
+        continue
+    fi
 
-if [[ $status_nvcr -eq 0 || $status_ghcr -eq 0 ]]; then
-    export should_continue=false
-else
-    export should_continue=true
-fi
+    if regctl manifest inspect "nvcr.io/nvidia/driver:${DRIVER_BRANCH}-${KERNEL_VERSION}-${DIST}" --platform="linux/${PLATFORM}" > /dev/null 2>&1 ||
+        regctl manifest inspect "ghcr.io/nvidia/driver:${DRIVER_BRANCH}-${KERNEL_VERSION}-${DIST}" --platform="linux/${PLATFORM}" > /dev/null 2>&1; then
+        continue
+    fi
+    KERNEL_VERSIONS_TO_TEST+=("$KERNEL_VERSION")
+done
