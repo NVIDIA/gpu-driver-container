@@ -244,9 +244,50 @@ jobs:
             yq eval '.spec.instance.image.architecture = strenv(PLATFORM)' -i tests/holodeck_ubuntu.yaml
             yq eval '.spec.instance.type = "g5g.xlarge"' -i tests/holodeck_ubuntu.yaml
             yq eval '.spec.instance.region = "us-west-2"' -i tests/holodeck_ubuntu.yaml
+            yq eval '.spec.instance.availabilityZone = "us-west-2a"' -i tests/holodeck_ubuntu.yaml
           fi
 
       - name: Set up Holodeck
+        id: holodeck_us_west_2a
+        continue-on-error: ${{ env.PLATFORM == 'arm64' }}
+        uses: NVIDIA/holodeck@5e5ff28774f54664c56ca43040aa4e738a333feb # v0.5.1
+        env:
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SSH_KEY: ${{ secrets.AWS_SSH_KEY }}
+        with:
+          aws_access_key_id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws_secret_access_key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws_ssh_key: ${{ secrets.AWS_SSH_KEY }}
+          holodeck_config: "tests/holodeck_ubuntu.yaml"
+      # The Holodeck action only creates an environment when .cache is absent;
+      # otherwise it runs its cleanup and succeeds without creating anything.
+      - name: Move Holodeck config to us-west-2b
+        if: ${{ steps.holodeck_us_west_2a.outcome == 'failure' }}
+        run: |
+          sudo rm -rf .cache
+          yq eval '.spec.instance.availabilityZone = "us-west-2b"' -i tests/holodeck_ubuntu.yaml
+      - name: Set up Holodeck in us-west-2b
+        id: holodeck_us_west_2b
+        if: ${{ steps.holodeck_us_west_2a.outcome == 'failure' }}
+        continue-on-error: true
+        uses: NVIDIA/holodeck@5e5ff28774f54664c56ca43040aa4e738a333feb # v0.5.1
+        env:
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SSH_KEY: ${{ secrets.AWS_SSH_KEY }}
+        with:
+          aws_access_key_id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws_secret_access_key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws_ssh_key: ${{ secrets.AWS_SSH_KEY }}
+          holodeck_config: "tests/holodeck_ubuntu.yaml"
+      - name: Move Holodeck config to us-west-2c
+        if: ${{ steps.holodeck_us_west_2b.outcome == 'failure' }}
+        run: |
+          sudo rm -rf .cache
+          yq eval '.spec.instance.availabilityZone = "us-west-2c"' -i tests/holodeck_ubuntu.yaml
+      - name: Set up Holodeck in us-west-2c
+        if: ${{ steps.holodeck_us_west_2b.outcome == 'failure' }}
         uses: NVIDIA/holodeck@5e5ff28774f54664c56ca43040aa4e738a333feb # v0.5.1
         env:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
