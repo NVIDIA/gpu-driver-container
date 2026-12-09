@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=ubuntu:noble-20261110.1
+ARG BASE_IMAGE=ubuntu:noble-20261120.1
 ARG LOCAL_DRIVER=false
 
 FROM ${BASE_IMAGE} AS build

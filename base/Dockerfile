@@ -1,5 +1,5 @@
 # Ubuntu 26.04
-FROM ubuntu:resolute-20261105.1 AS resolute
+FROM ubuntu:resolute-20261123 AS resolute
 
 SHELL ["/bin/bash", "-c"]
 
@@ -35,7 +35,7 @@ RUN chmod +x /usr/local/bin/generate-ci-config && \
 ENTRYPOINT ["/usr/bin/sleep","1000"]
 
 # Ubuntu 24.04
-FROM ubuntu:noble-20261110.1 AS noble
+FROM ubuntu:noble-20261120.1 AS noble
 
 SHELL ["/bin/bash", "-c"]
 
