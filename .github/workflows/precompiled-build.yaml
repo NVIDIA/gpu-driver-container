@@ -29,6 +29,10 @@ on:
       lts-kernel:
         required: true
         type: string
+      pinned-kernel-version:
+        description: 'Exact kernel to build, e.g. 6.8.0-1069-azure-fde; empty builds the newest kernel'
+        default: ''
+        type: string
       platforms:
         default: '["amd64", "arm64"]'
         type: string
@@ -102,6 +106,7 @@ jobs:
           DRIVER_BRANCH: ${{ inputs.driver-branch }}
           KERNEL_FLAVOR: ${{ inputs.flavor }}
           LTS_KERNEL: ${{ inputs.lts-kernel }}
+          PINNED_KERNEL_VERSION: ${{ inputs.pinned-kernel-version }}
           DIST: ${{ inputs.dist }}
           OUTPUT_TYPE: ${{ inputs.output }}
         run: |
@@ -113,6 +118,7 @@ jobs:
           # The Makefile's build-% rule parses DRIVER_BRANCH from the target name
           # ("noble" for build-base-noble); only a command-line value overrides it.
           make DRIVER_BRANCH="$DRIVER_BRANCH" KERNEL_FLAVOR="$KERNEL_FLAVOR" LTS_KERNEL="$LTS_KERNEL" \
+            PINNED_KERNEL_VERSION="$PINNED_KERNEL_VERSION" \
             DOCKER_BUILD_PLATFORM_OPTIONS="--platform=linux/${DISCOVERY_ARCH}" \
             DOCKER_BUILD_OPTIONS="--load --provenance=false --sbom=false" "build-base-${BASE_TARGET}"
           BASE_IMAGE="${IMAGE_NAME}:base-${BASE_TARGET}-${LTS_KERNEL}-${KERNEL_FLAVOR}-${DRIVER_BRANCH}"
