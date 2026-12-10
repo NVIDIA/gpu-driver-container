@@ -23,10 +23,36 @@ SUPPORTED_KERNELS_LINUX_IMAGE_LIST=$(apt-cache search linux-image-${LTS_KERNEL}.
 # Grab latest driver version for nvidia-utils-${DRIVER_BRANCH}-server
 DRIVER_VERSION=$(apt-cache show nvidia-utils-${DRIVER_BRANCH}-server |grep Version |awk '{print $2}' | cut -d'-' -f1 | head -n 1)
 
-# Get the latest kernel from linux-signatures-list and linux-images-list
-# As list is already sorted , compare the kernel version and find exact match
-# get the latest kernel version with tail
-SK=$(grep -Fxf <(echo "$SUPPORTED_KERNELS_LINUX_SIGNATURES_LIST") <(echo "$SUPPORTED_KERNELS_LINUX_IMAGE_LIST") | tail -n1)
+fail_pinned_kernel() {
+  echo "Cannot build kernel ${SK} for LTS kernel ${LTS_KERNEL}, flavor ${KERNEL_FLAVOR} and driver branch ${DRIVER_BRANCH} on $(grep -oP '^VERSION_CODENAME=\K.*' /etc/os-release): $1" >&2
+  exit 1
+}
+
+if [[ -n "${PINNED_KERNEL_VERSION:-}" ]]; then
+  SK="$PINNED_KERNEL_VERSION"
+  if ! [[ "$SK" =~ ^"$LTS_KERNEL"\.[0-9]+-[0-9]+-"$KERNEL_FLAVOR"$ ]]; then
+    fail_pinned_kernel "it is not a ${LTS_KERNEL} kernel of flavor ${KERNEL_FLAVOR}"
+  fi
+  if ! grep -Fxq "$SK" <<< "$SUPPORTED_KERNELS_LINUX_SIGNATURES_LIST"; then
+    fail_pinned_kernel "the archive has no linux-signatures-nvidia-${SK}"
+  fi
+  if ! grep -Fxq "$SK" <<< "$SUPPORTED_KERNELS_LINUX_IMAGE_LIST"; then
+    fail_pinned_kernel "the archive has no linux-image-${SK}"
+  fi
+  # Each kernel ABI's modules are built for one driver release, and the archive keeps only the
+  # newest driver userspace, so an older ABI can be left with no matching userspace to install.
+  MODULES_DRIVER_VERSION=$(apt-cache show "linux-modules-nvidia-${DRIVER_BRANCH}-server-${SK}" 2>/dev/null |
+    grep -oP "nvidia-kernel-common-${DRIVER_BRANCH}-server \(>= \K[^)]+" | cut -d'-' -f1 | head -n 1)
+  if [[ -z "$MODULES_DRIVER_VERSION" ]]; then
+    fail_pinned_kernel "the archive has no linux-modules-nvidia-${DRIVER_BRANCH}-server-${SK}"
+  fi
+  if [[ "$MODULES_DRIVER_VERSION" != "$DRIVER_VERSION" ]]; then
+    fail_pinned_kernel "its kernel modules (linux-modules-nvidia-${DRIVER_BRANCH}-server-${SK}) are built for driver ${MODULES_DRIVER_VERSION}, but the archive has nvidia-utils-${DRIVER_BRANCH}-server ${DRIVER_VERSION:-(none found)}, so the image would mix two driver versions"
+  fi
+else
+  # The image list is sorted by ABI number, so the last kernel that also has signatures is the newest.
+  SK=$(grep -Fxf <(echo "$SUPPORTED_KERNELS_LINUX_SIGNATURES_LIST") <(echo "$SUPPORTED_KERNELS_LINUX_IMAGE_LIST") | tail -n1)
+fi
 
 # Write to file
 echo "export KERNEL_VERSION=$SK DRIVER_VERSION=$DRIVER_VERSION DRIVER_VERSIONS=$DRIVER_VERSION" > /var/kernel_version.txt

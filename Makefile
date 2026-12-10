@@ -240,6 +240,7 @@ $(BASE_BUILD_TARGETS):
 				--build-arg DRIVER_BRANCH="$(DRIVER_BRANCH)" \
 				--build-arg KERNEL_FLAVOR="$(KERNEL_FLAVOR)" \
 				--build-arg LTS_KERNEL="$(LTS_KERNEL)" \
+				--build-arg PINNED_KERNEL_VERSION="$(PINNED_KERNEL_VERSION)" \
 				--file $(DOCKERFILE) \
 				$(CURDIR)/base
 
