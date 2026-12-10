@@ -121,7 +121,7 @@ jobs:
       - determine-e2e-test-matrix
       - set-driver-version-matrix
     outputs:
-      matrix_values_not_empty: ${{ steps.set_kernel_version.outputs.matrix_values_not_empty }}
+      has_e2e_kernels: ${{ steps.set_kernel_version.outputs.has_e2e_kernels }}
       matrix_values: ${{ steps.set_kernel_version.outputs.matrix_values }}
       exclude_matrix_values: ${{ steps.set_kernel_version.outputs.exclude_matrix_values }}
       publish_matrix_values: ${{ steps.set_kernel_version.outputs.publish_matrix_values }}
@@ -139,14 +139,12 @@ jobs:
         env:
           GH_TOKEN:  ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "matrix_values_not_empty=0" >> $GITHUB_OUTPUT
           kernel_versions=()
 
           # Read and merge kernel_version values from all platform artifacts (amd64 and arm64)
           for f in $(find ./matrix-values-artifacts -name "matrix_values_*.json" -type f 2>/dev/null); do
             value=$(jq -r '.[]' "$f")
             kernel_versions+=($value)
-            echo "matrix_values_not_empty=1" >> $GITHUB_OUTPUT
           done
           kernel_versions=($(printf '%s\n' "${kernel_versions[@]}" | sort -u))
           echo "Collected Kernel Versions: ${kernel_versions[@]}"
@@ -156,11 +154,8 @@ jobs:
           exclude_combined_values=$(printf '%s\n' "${kernel_versions[@]}" | jq -R . | jq -s -c 'map(select(test("azure")))')
           exclude_combined_values=$(echo "$exclude_combined_values" | jq -c '[.[] | {kernel_version: .}]')
           echo "exclude_combined_values Kernel Versions : $exclude_combined_values"
-          # If all collected kernel versions are excluded, treat the matrix as empty so a standalone azure kernel release does not trigger e2e tests.
-          all_matched=$(echo "$combined_values" | jq -r --argjson exclude "$exclude_combined_values" 'all(. == ($exclude[].kernel_version))')
-          if [ "$all_matched" = "true" ]; then
-            echo "matrix_values_not_empty=0" >> $GITHUB_OUTPUT
-          fi
+          # Read kernel_versions, not combined_values, which is [""] when nothing was built.
+          echo "has_e2e_kernels=$(jq -n '$ARGS.positional | any(.[]; test("azure") | not)' --args "${kernel_versions[@]}")" >> "$GITHUB_OUTPUT"
           echo "matrix_values=$combined_values" >> $GITHUB_OUTPUT
           echo "exclude_matrix_values=$exclude_combined_values" >> $GITHUB_OUTPUT
           # Deduplicate for publish: strip -arm64 suffix and remove duplicates
@@ -173,7 +168,7 @@ jobs:
       # slack notification for new kernel release before e2e tests starts
       # as e2e tests may fail for new kernel release
       - name: Slack notification
-        if: ${{ steps.set_kernel_version.outputs.matrix_values_not_empty == '1' && github.ref == 'refs/heads/main' }}
+        if: ${{ steps.set_kernel_version.outputs.has_e2e_kernels == 'true' && github.ref == 'refs/heads/main' }}
         uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
         with:
           token: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -190,7 +185,7 @@ jobs:
     needs:
       - collect-e2e-test-matrix
       - set-driver-version-matrix
-    if: ${{ needs.collect-e2e-test-matrix.outputs.matrix_values_not_empty == '1' }}
+    if: ${{ needs.collect-e2e-test-matrix.outputs.has_e2e_kernels == 'true' }}
     strategy:
       matrix:
         kernel_version: ${{ fromJson(needs.collect-e2e-test-matrix.outputs.matrix_values) }}
