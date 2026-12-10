@@ -19,6 +19,49 @@ on:
   schedule:
     - cron: '00 09 * * *'
   workflow_dispatch:
+    inputs:
+      driver-branch:
+        description: 'Driver branch to build'
+        type: choice
+        options:
+          - all
+          - '580'
+          - '595'
+        default: all
+      dist:
+        description: 'Ubuntu release to build (required when kernel versions are set)'
+        type: choice
+        options:
+          - all
+          - ubuntu22.04
+          - ubuntu24.04
+          - ubuntu26.04
+        default: all
+      kernel-flavor:
+        description: 'Kernel flavor to build'
+        type: choice
+        options:
+          - all
+          - aws
+          - azure
+          - azure-fde
+          - generic
+          - nvidia
+          - nvidia-64k
+          - oracle
+        default: all
+      kernel-versions:
+        description: 'Exact kernels to build instead of the newest, comma-separated, e.g. 6.8.0-1040-aws; rebuilt even if already published'
+        type: string
+        default: ''
+      publish:
+        description: 'Publish driver images (main only)'
+        type: boolean
+        default: false
+      post-to-slack:
+        description: 'Post to Slack (main only)'
+        type: boolean
+        default: false
 
 concurrency:
   group: precompiled-driver-build-${{ github.ref }}
@@ -30,38 +73,32 @@ jobs:
     outputs:
       driver_branch: ${{ steps.generate_matrix_config.outputs.driver_branch }}
       exclude_build_matrix_pairs: ${{ steps.generate_matrix_config.outputs.exclude_build_matrix_pairs }}
-      exclude_precompiled_build_matrix: ${{ steps.generate_matrix_config.outputs.exclude_precompiled_build_matrix }}
       exclude_precompiled_e2e_matrix: ${{ steps.generate_matrix_config.outputs.exclude_precompiled_e2e_matrix }}
       kernel_flavors: ${{ steps.generate_matrix_config.outputs.kernel_flavors }}
       dist: ${{ steps.generate_matrix_config.outputs.dist }}
       lts_kernel: ${{ steps.generate_matrix_config.outputs.lts_kernel }}
       platforms: ${{ steps.generate_matrix_config.outputs.platforms }}
+      build_matrix: ${{ steps.generate_matrix_config.outputs.build_matrix }}
+      has_pinned_kernels: ${{ steps.generate_matrix_config.outputs.has_pinned_kernels }}
+      publish: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.publish) }}
+      post_to_slack: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.post-to-slack) }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Read driver versions
+      - name: Generate build matrix
         id: generate_matrix_config
-        run: |
-          CONFIG_FILE=.github/precompiled-matrix-config.json
-
-          echo "driver_branch=$(jq -c '.driver_branch' "$CONFIG_FILE")" >> "$GITHUB_OUTPUT"
-          echo "kernel_flavors=$(jq -c '.kernel_flavors' "$CONFIG_FILE")" >> "$GITHUB_OUTPUT"
-          echo "dist=$(jq -c '.dist' "$CONFIG_FILE")" >> "$GITHUB_OUTPUT"
-          echo "lts_kernel=$(jq -c '.lts_kernel' "$CONFIG_FILE")" >> "$GITHUB_OUTPUT"
-          echo "exclude_build_matrix_pairs=$(jq -c '.exclude_build_matrix_pairs' "$CONFIG_FILE")" >> "$GITHUB_OUTPUT"
-          echo "exclude_precompiled_build_matrix=$(jq -c '.exclude_precompiled_build_matrix' "$CONFIG_FILE")" >> "$GITHUB_OUTPUT"
-          echo "exclude_precompiled_e2e_matrix=$(jq -c '.exclude_precompiled_e2e_matrix' "$CONFIG_FILE")" >> "$GITHUB_OUTPUT"
-          echo "platforms=$(jq -c '.platforms' "$CONFIG_FILE")" >> "$GITHUB_OUTPUT"
+        env:
+          SELECTED_DRIVER_BRANCH: ${{ inputs.driver-branch }}
+          SELECTED_DIST: ${{ inputs.dist }}
+          SELECTED_KERNEL_FLAVOR: ${{ inputs.kernel-flavor }}
+          PINNED_KERNEL_VERSIONS: ${{ inputs.kernel-versions }}
+        run: .github/scripts/precompiled-matrix.sh .github/precompiled-matrix-config.json >> "$GITHUB_OUTPUT"
 
   precompiled-build-image:
     needs: set-driver-version-matrix
     strategy:
       matrix:
-        driver_branch: ${{ fromJson(needs.set-driver-version-matrix.outputs.driver_branch) }}
-        flavor: ${{ fromJson(needs.set-driver-version-matrix.outputs.kernel_flavors) }}
-        dist: ${{ fromJson(needs.set-driver-version-matrix.outputs.dist) }}
-        lts_kernel: ${{ fromJson(needs.set-driver-version-matrix.outputs.lts_kernel) }}
-        exclude: ${{ fromJson(needs.set-driver-version-matrix.outputs.exclude_precompiled_build_matrix) }}
+        include: ${{ fromJson(needs.set-driver-version-matrix.outputs.build_matrix) }}
       max-parallel: 20
     uses: ./.github/workflows/precompiled-build.yaml
     with:
@@ -69,6 +106,7 @@ jobs:
       flavor: ${{ matrix.flavor }}
       dist: ${{ matrix.dist }}
       lts-kernel: ${{ matrix.lts_kernel }}
+      pinned-kernel-version: ${{ matrix.pinned_kernel_version }}
       platforms: ${{ needs.set-driver-version-matrix.outputs.platforms }}
       output: oci
 
@@ -106,6 +144,7 @@ jobs:
           DRIVER_BRANCHES_JSON: ${{ needs.set-driver-version-matrix.outputs.driver_branch }}
           EXCLUDE_PAIRS_JSON: ${{ needs.set-driver-version-matrix.outputs.exclude_build_matrix_pairs }}
           PLATFORMS_JSON: ${{ needs.set-driver-version-matrix.outputs.platforms }}
+          INCLUDE_PUBLISHED_KERNELS: ${{ needs.set-driver-version-matrix.outputs.has_pinned_kernels }}
         run: ./tests/scripts/build-kernel-matrix.sh "${{ matrix.dist }}" "${{ matrix.lts_kernel }}"
 
       - name: Upload kernel matrix values as artifacts
@@ -139,36 +178,27 @@ jobs:
         env:
           GH_TOKEN:  ${{ secrets.GITHUB_TOKEN }}
         run: |
-          kernel_versions=()
-
-          # Read and merge kernel_version values from all platform artifacts (amd64 and arm64)
-          for f in $(find ./matrix-values-artifacts -name "matrix_values_*.json" -type f 2>/dev/null); do
-            value=$(jq -r '.[]' "$f")
-            kernel_versions+=($value)
-          done
-          kernel_versions=($(printf '%s\n' "${kernel_versions[@]}" | sort -u))
-          echo "Collected Kernel Versions: ${kernel_versions[@]}"
-          combined_values=$(printf '%s\n' "${kernel_versions[@]}" | jq -R . | jq -s -c .  | tr -d ' \n')
+          combined_values='[]'
+          if [[ -d ./matrix-values-artifacts ]]; then
+            combined_values=$(find ./matrix-values-artifacts -name 'matrix_values_*.json' -type f -exec cat {} + |
+              jq -sc 'add // [] | unique')
+          fi
           echo "Combined Kernel Versions JSON: $combined_values"
           # FIXME -- remove once azure kernel upgrade starts working
-          exclude_combined_values=$(printf '%s\n' "${kernel_versions[@]}" | jq -R . | jq -s -c 'map(select(test("azure")))')
-          exclude_combined_values=$(echo "$exclude_combined_values" | jq -c '[.[] | {kernel_version: .}]')
-          echo "exclude_combined_values Kernel Versions : $exclude_combined_values"
-          # Read kernel_versions, not combined_values, which is [""] when nothing was built.
-          echo "has_e2e_kernels=$(jq -n '$ARGS.positional | any(.[]; test("azure") | not)' --args "${kernel_versions[@]}")" >> "$GITHUB_OUTPUT"
-          echo "matrix_values=$combined_values" >> $GITHUB_OUTPUT
-          echo "exclude_matrix_values=$exclude_combined_values" >> $GITHUB_OUTPUT
-          # Deduplicate for publish: strip -arm64 suffix and remove duplicates
-          publish_versions=($(printf '%s\n' "${kernel_versions[@]}" | sed 's/-arm64$//' | sort -u))
-          publish_values=$(printf '%s\n' "${publish_versions[@]}" | jq -R . | jq -s -c . | tr -d ' \n')
-          echo "publish_matrix_values=$publish_values" >> $GITHUB_OUTPUT
-          published_kernels=$(printf " %s " "${kernel_versions[@]}")
-          echo "published_kernels=${published_kernels}" >> $GITHUB_OUTPUT
+          azure_e2e_excludes=$(jq -c '[.[] | select(test("azure")) | {kernel_version: .}]' <<<"$combined_values")
+          echo "Kernels skipping e2e (azure): $azure_e2e_excludes"
+          {
+            echo "has_e2e_kernels=$(jq 'any(.[]; test("azure") | not)' <<<"$combined_values")"
+            echo "matrix_values=$combined_values"
+            echo "exclude_matrix_values=$azure_e2e_excludes"
+            echo "publish_matrix_values=$(jq -c 'map(sub("-arm64$"; "")) | unique' <<<"$combined_values")"
+            echo "published_kernels=$(jq -r 'join(" ")' <<<"$combined_values")"
+          } >> "$GITHUB_OUTPUT"
 
       # slack notification for new kernel release before e2e tests starts
       # as e2e tests may fail for new kernel release
       - name: Slack notification
-        if: ${{ steps.set_kernel_version.outputs.has_e2e_kernels == 'true' && github.ref == 'refs/heads/main' }}
+        if: ${{ steps.set_kernel_version.outputs.has_e2e_kernels == 'true' && needs.set-driver-version-matrix.outputs.post_to_slack == 'true' }}
         uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
         with:
           token: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -313,6 +343,15 @@ jobs:
       - set-driver-version-matrix
       - collect-e2e-test-matrix
       - e2e-tests-nvidiadriver
+    if: >-
+      ${{ !cancelled()
+      && needs.set-driver-version-matrix.outputs.publish == 'true'
+      && needs.collect-e2e-test-matrix.result == 'success'
+      && (needs.e2e-tests-nvidiadriver.result == 'success'
+        || (needs.e2e-tests-nvidiadriver.result == 'skipped'
+          && needs.collect-e2e-test-matrix.outputs.matrix_values != '[]'
+          && needs.collect-e2e-test-matrix.outputs.has_e2e_kernels == 'false'
+          && github.event_name == 'workflow_dispatch')) }}
     env:
       REGISTRY_AUTH_FILE: ${{ github.workspace }}/config.json
     strategy:
@@ -350,15 +389,17 @@ jobs:
           mkdir -p "$(dirname "${REGISTRY_AUTH_FILE}")"
           echo "${{ secrets.GITHUB_TOKEN }}" | skopeo login ${PRIVATE_REGISTRY} -u ${{ github.actor }} --password-stdin --authfile "${REGISTRY_AUTH_FILE}"
 
+      # GitLab picks up only the kernel named in the base tag, so pointing it at an older exact kernel
+      # would stop the newest kernel from being picked up.
       - name: Download base image artifact
-        if: steps.set_image_vars.outputs.run_publish == 'true'
+        if: ${{ steps.set_image_vars.outputs.run_publish == 'true' && needs.set-driver-version-matrix.outputs.has_pinned_kernels == 'false' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: base-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}
           path: ./
 
       - name: Publish base image
-        if: steps.set_image_vars.outputs.run_publish == 'true'
+        if: ${{ steps.set_image_vars.outputs.run_publish == 'true' && needs.set-driver-version-matrix.outputs.has_pinned_kernels == 'false' }}
         run: |
           LTS_KERNEL=$(echo "${{ env.KERNEL_VERSION }}" | sed -E 's/^([0-9]+\.[0-9]+)\..*/\1/')
           KERNEL_FLAVOR=$(echo "${{ env.KERNEL_VERSION }}" | sed -E 's/^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-(.*)-ubuntu[0-9]+\.[0-9]+$/\1/')
@@ -372,11 +413,7 @@ jobs:
           fi
           image_path="./base-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}.tar"
           echo "uploading  $image_path"
-          if [[ "${{ github.ref == 'refs/heads/main' }}" == "true" ]]; then
-            skopeo copy --authfile "${REGISTRY_AUTH_FILE}" "docker-archive:${image_path}" docker://${PRIVATE_REGISTRY}/nvidia/driver:base-${BASE_TARGET}-${LTS_KERNEL}-${KERNEL_FLAVOR}-${{ matrix.driver_branch }}
-          else
-            echo "Skipping base image push for non-main branch ${{ github.ref }}"
-          fi
+          skopeo copy --authfile "${REGISTRY_AUTH_FILE}" "docker-archive:${image_path}" docker://${PRIVATE_REGISTRY}/nvidia/driver:base-${BASE_TARGET}-${LTS_KERNEL}-${KERNEL_FLAVOR}-${{ matrix.driver_branch }}
 
       - name: Download built image artifact
         if: steps.set_image_vars.outputs.run_publish == 'true'
@@ -391,23 +428,19 @@ jobs:
           image_path="./driver-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}.tar"
           IMAGE="${PRIVATE_REGISTRY}/nvidia/driver:${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}"
           echo "uploading  $image_path"
-          if [[ "${{ github.ref == 'refs/heads/main' }}" == "true" ]]; then
-            skopeo copy --all --authfile "${REGISTRY_AUTH_FILE}" "oci-archive:${image_path}" "docker://${IMAGE}"
+          skopeo copy --all --authfile "${REGISTRY_AUTH_FILE}" "oci-archive:${image_path}" "docker://${IMAGE}"
 
-            skopeo inspect --raw "oci-archive:${image_path}" > ./local-manifest.json
-            skopeo inspect --raw --authfile "${REGISTRY_AUTH_FILE}" "docker://${IMAGE}" > ./remote-manifest.json
-            .github/scripts/verify-manifest-match.sh ./local-manifest.json ./remote-manifest.json
-          else
-            echo "Skipping image push for non-main branch ${{ github.ref }}"
-          fi
+          skopeo inspect --raw "oci-archive:${image_path}" > ./local-manifest.json
+          skopeo inspect --raw --authfile "${REGISTRY_AUTH_FILE}" "docker://${IMAGE}" > ./remote-manifest.json
+          .github/scripts/verify-manifest-match.sh ./local-manifest.json ./remote-manifest.json
 
       - name: Record published image
-        if: ${{ steps.set_image_vars.outputs.run_publish == 'true' && github.ref == 'refs/heads/main' }}
+        if: steps.set_image_vars.outputs.run_publish == 'true'
         run: |
           echo "${PRIVATE_REGISTRY}/nvidia/driver:${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}" > ./published-image.txt
 
       - name: Upload published image record
-        if: ${{ steps.set_image_vars.outputs.run_publish == 'true' && github.ref == 'refs/heads/main' }}
+        if: steps.set_image_vars.outputs.run_publish == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: published-image-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}
@@ -417,8 +450,9 @@ jobs:
   notify-published-images:
     runs-on: linux-amd64-cpu4
     needs:
+      - set-driver-version-matrix
       - publish-precompiled-image
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.publish-precompiled-image.result != 'skipped' }}
+    if: ${{ !cancelled() && needs.set-driver-version-matrix.outputs.post_to_slack == 'true' && needs.publish-precompiled-image.result != 'skipped' }}
     steps:
       - name: Download published image records
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
