@@ -184,6 +184,7 @@ jobs:
         driver:
           - 580
           - 595
+          - 620
         flavor:
           - aws
           - azure
@@ -216,6 +217,9 @@ jobs:
             driver: 580
           - ispr: true
             flavor: nvidia-64k
+            driver: 620
+          - ispr: true
+            flavor: nvidia-64k
             lts_kernel: "7.0"
           - ispr: true
             flavor: oracle
@@ -228,6 +232,9 @@ jobs:
           - lts_kernel: "7.0"
             dist: ubuntu22.04
           - driver: 580
+            dist: ubuntu26.04
+          # ubuntu26.04/precompiled/local-repo.sh does not handle the R620 package layout yet
+          - driver: 620
             dist: ubuntu26.04
           - flavor: azure-fde
             dist: ubuntu22.04
