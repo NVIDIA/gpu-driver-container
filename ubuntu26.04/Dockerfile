@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=ubuntu:resolute-20261105.1
+ARG BASE_IMAGE=ubuntu:resolute-20261123
 ARG LOCAL_DRIVER=false
 
 FROM ${BASE_IMAGE} AS build
