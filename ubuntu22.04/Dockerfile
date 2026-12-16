@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=ubuntu:jammy-20261114.1
+ARG BASE_IMAGE=ubuntu:jammy-20261214.1
 ARG LOCAL_DRIVER=false
 
 FROM ${BASE_IMAGE} AS build
