@@ -184,6 +184,7 @@ jobs:
         driver:
           - 580
           - 595
+          - 620
         flavor:
           - aws
           - azure
@@ -214,6 +215,9 @@ jobs:
           - ispr: true
             flavor: nvidia-64k
             driver: 580
+          - ispr: true
+            flavor: nvidia-64k
+            driver: 620
           - ispr: true
             flavor: nvidia-64k
             lts_kernel: "7.0"

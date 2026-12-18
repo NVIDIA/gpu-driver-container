@@ -34,7 +34,11 @@ nvsdm_download() {
 }
 
 fabricmanager_download() {
-  download_apt_with_dep nvidia-fabricmanager ${DRIVER_VERSION}*
+  if [ "$DRIVER_BRANCH" -ge "620" ]; then
+    download_apt_with_dep nvidia-fabricmanager-direct
+  else
+    download_apt_with_dep nvidia-fabricmanager ${DRIVER_VERSION}*
+  fi
 }
 
 nscq_download() {
@@ -42,19 +46,38 @@ nscq_download() {
 }
 
 imex_download() {
-  download_apt_with_dep nvidia-imex ${DRIVER_VERSION}*
+  if [ "$DRIVER_BRANCH" -ge "620" ]; then
+    download_apt_with_dep nvidia-imex-direct
+  else
+    download_apt_with_dep nvidia-imex ${DRIVER_VERSION}*
+  fi
 }
 
 download_driver_package_deps () {
   apt-get update
   pushd ${LOCAL_REPO_DIR}
 
-  download_apt_with_dep linux-objects-nvidia-${DRIVER_BRANCH}-server-${KERNEL_VERSION}
+  # From R620, fabric manager and IMEX ship as -direct packages versioned independently of the
+  # driver. nvidia-driver-pinning pins them and their libraries to the versions matching the driver.
+  if [ "$DRIVER_BRANCH" -ge "620" ]; then
+    apt-get install -y --no-install-recommends "nvidia-driver-pinning-${DRIVER_VERSION}"
+  fi
+
+  # From R615, Ubuntu publishes only the open kernel modules, so the proprietary modules package and
+  # the objects package it is linked from are only downloaded for older branches.
+  if [ "$DRIVER_BRANCH" -lt "615" ]; then
+    download_apt_with_dep linux-objects-nvidia-${DRIVER_BRANCH}-server-${KERNEL_VERSION}
+    download_apt_with_dep linux-modules-nvidia-${DRIVER_BRANCH}-server-${KERNEL_VERSION}
+  fi
   download_apt_with_dep linux-signatures-nvidia-${KERNEL_VERSION}
-  download_apt_with_dep linux-modules-nvidia-${DRIVER_BRANCH}-server-${KERNEL_VERSION}
   download_apt_with_dep linux-modules-nvidia-${DRIVER_BRANCH}-server-open-${KERNEL_VERSION}
   download_apt_with_dep nvidia-utils-${DRIVER_BRANCH}-server
   download_apt_with_dep nvidia-headless-no-dkms-${DRIVER_BRANCH}-server
+  # From R615, nvidia-headless-no-dkms depends on its -open variant, which download_apt_with_dep
+  # filters out of the dependency list because its name contains the parent package name.
+  if [ "$DRIVER_BRANCH" -ge "615" ]; then
+    download_apt_with_dep nvidia-headless-no-dkms-${DRIVER_BRANCH}-server-open
+  fi
   download_apt_with_dep libnvidia-decode-${DRIVER_BRANCH}-server
   download_apt_with_dep libnvidia-extra-${DRIVER_BRANCH}-server
   download_apt_with_dep libnvidia-encode-${DRIVER_BRANCH}-server
