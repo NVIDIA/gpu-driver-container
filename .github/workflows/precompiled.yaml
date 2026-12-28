@@ -247,7 +247,7 @@ jobs:
           fi
 
       - name: Set up Holodeck
-        uses: NVIDIA/holodeck@5e5ff28774f54664c56ca43040aa4e738a333feb # v0.5.1
+        uses: NVIDIA/holodeck@893d4e586c9bfbe4a8fbf7c0ec044b76981693f1 # v0.8.0
         env:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
